@@ -1,10 +1,10 @@
 import os
 import cv2
 import numpy as np
-from sklearn.svm import SVC
+import mediapipe as mp
 from sklearn.metrics.pairwise import cosine_similarity
 from collections import deque
-import insightface
+from insightface.app import FaceAnalysis
 
 # -----------------------------
 # CONFIG
@@ -12,24 +12,112 @@ import insightface
 DATASET_PATH = "dataset"
 CROPPED_PATH = "cropped_faces"
 
+DETECTOR_MODEL = "models/blaze_face_full_range.tflite"
+LANDMARK_MODEL = "models/face_landmarker.task"
+
 os.makedirs(CROPPED_PATH, exist_ok=True)
 
 # -----------------------------
-# INIT INSIGHTFACE (ArcFace embeddings)
+# INIT MEDIAPIPE
 # -----------------------------
-app = insightface.app.FaceAnalysis(name="buffalo_l")
+BaseOptions = mp.tasks.BaseOptions
+VisionRunningMode = mp.tasks.vision.RunningMode
+
+FaceDetector = mp.tasks.vision.FaceDetector
+FaceDetectorOptions = mp.tasks.vision.FaceDetectorOptions
+
+FaceLandmarker = mp.tasks.vision.FaceLandmarker
+FaceLandmarkerOptions = mp.tasks.vision.FaceLandmarkerOptions
+
+face_detector = FaceDetector.create_from_options(
+    FaceDetectorOptions(
+        base_options=BaseOptions(model_asset_path=DETECTOR_MODEL),
+        running_mode=VisionRunningMode.IMAGE
+    )
+)
+
+landmarker = FaceLandmarker.create_from_options(
+    FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=LANDMARK_MODEL),
+        running_mode=VisionRunningMode.IMAGE,
+        num_faces=1
+    )
+)
+
+# -----------------------------
+# INIT INSIGHTFACE
+# -----------------------------
+app = FaceAnalysis(name="buffalo_l")  # strong ArcFace model
 app.prepare(ctx_id=0, det_size=(640, 640))
 
 # -----------------------------
-# STORAGE
+# FUNCTIONS
 # -----------------------------
-X = []
-y = []
+def detect_faces(image):
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=image)
+    result = face_detector.detect(mp_image)
+    return result.detections if result.detections else []
+
+
+def extract_face(image, detection):
+    bbox = detection.bounding_box
+    x, y, w, h = bbox.origin_x, bbox.origin_y, bbox.width, bbox.height
+
+    x, y = max(0, x), max(0, y)
+    return image[y:y + h, x:x + w]
+
+
+def align_face(face_img):
+    rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+    result = landmarker.detect(mp_image)
+
+    if not result.face_landmarks:
+        return face_img
+
+    lm = result.face_landmarks[0]
+
+    left_eye = lm[33]
+    right_eye = lm[263]
+
+    h, w, _ = face_img.shape
+
+    lx, ly = int(left_eye.x * w), int(left_eye.y * h)
+    rx, ry = int(right_eye.x * w), int(right_eye.y * h)
+
+    angle = np.degrees(np.arctan2(ry - ly, rx - lx))
+
+    M = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+    return cv2.warpAffine(face_img, M, (w, h))
+
+
+# -----------------------------
+# INSIGHTFACE EMBEDDING
+# -----------------------------
+def get_insightface_embedding(face_img):
+    aligned = align_face(face_img)
+
+    # InsightFace expects BGR image
+    faces = app.get(aligned)
+
+    if len(faces) == 0:
+        return None
+
+    emb = faces[0].embedding
+
+    # Normalize
+    emb = emb / np.linalg.norm(emb)
+
+    return emb
+
 
 # -----------------------------
 # LOAD DATASET
 # -----------------------------
-print("[INFO] Processing dataset...")
+print("[INFO] Loading dataset...")
+
+cosine_db = {}
 
 for file in os.listdir(DATASET_PATH):
     if not file.lower().endswith((".jpg", ".png")):
@@ -43,80 +131,63 @@ for file in os.listdir(DATASET_PATH):
 
     name = file.split("_")[0]
 
-    faces = app.get(img)
+    detections = detect_faces(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
-    if len(faces) == 0:
-        print(f"[NO FACE] {file}")
-        continue
+    for i, det in enumerate(detections):
+        face = extract_face(img, det)
 
-    for i, face in enumerate(faces):
-        emb = face.embedding  # 512-D ArcFace vector
-        emb = emb / np.linalg.norm(emb)
+        if face.size == 0:
+            continue
 
-        X.append(emb)
-        y.append(name)
+        emb = get_insightface_embedding(face)
 
-        # save crop for inspection
-        x1, y1, x2, y2 = face.bbox.astype(int)
-        crop = img[y1:y2, x1:x2]
-        if crop.size > 0:
-            cv2.imwrite(os.path.join(CROPPED_PATH, f"{name}_{i}.jpg"), crop)
+        if emb is None:
+            continue
 
-print(f"[INFO] Samples: {len(X)}")
+        if name not in cosine_db:
+            cosine_db[name] = []
 
-# -----------------------------
-# TRAIN SVM MODEL
-# -----------------------------
-print("[INFO] Training SVM...")
+        cosine_db[name].append(emb)
 
-svm_model = SVC(kernel="linear", probability=True)
-svm_model.fit(X, y)
+        cv2.imwrite(os.path.join(CROPPED_PATH, f"{name}_{i}.jpg"), face)
 
-print("[INFO] SVM ready")
+print(f"[INFO] People loaded: {len(cosine_db)}")
 
 # -----------------------------
-# COSINE DATABASE (mean embeddings per class)
+# BUILD CENTROIDS
 # -----------------------------
-class_embeddings = {}
-
-for emb, label in zip(X, y):
-    if label not in class_embeddings:
-        class_embeddings[label] = []
-    class_embeddings[label].append(emb)
-
-cosine_db = []
+cosine_vectors = []
 cosine_labels = []
 
-for name, embs in class_embeddings.items():
+for name, embs in cosine_db.items():
     avg = np.mean(embs, axis=0)
     avg = avg / np.linalg.norm(avg)
-    cosine_db.append(avg)
+
+    cosine_vectors.append(avg)
     cosine_labels.append(name)
 
-cosine_db = np.array(cosine_db)
+cosine_vectors = np.array(cosine_vectors)
 
 # -----------------------------
-# RECOGNITION FUNCTIONS
+# PREDICTION
 # -----------------------------
-def svm_predict(emb):
-    probs = svm_model.predict_proba([emb])[0]
-    idx = np.argmax(probs)
-    return svm_model.classes_[idx], probs[idx] * 100
-
-
-def cosine_predict(emb):
-    sims = cosine_similarity([emb], cosine_db)[0]
+def cosine_predict(emb, threshold=0.6):
+    sims = cosine_similarity([emb], cosine_vectors)[0]
     idx = np.argmax(sims)
+
+    if sims[idx] < threshold:
+        return "Unknown", sims[idx] * 100
+
     return cosine_labels[idx], sims[idx] * 100
+
 
 # -----------------------------
 # TEMPORAL SMOOTHING
 # -----------------------------
-history_svm = deque(maxlen=5)
-history_cos = deque(maxlen=5)
+history = deque(maxlen=5)
 
 # -----------------------------
-# WEBCAM
+# REAL-TIME
 # -----------------------------
 cap = cv2.VideoCapture(0)
 
@@ -127,37 +198,40 @@ while True:
     if not ret:
         break
 
-    faces = app.get(frame)
+    detections = detect_faces(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
-    for face in faces:
-        emb = face.embedding
-        emb = emb / np.linalg.norm(emb)
+    for det in detections:
+        face = extract_face(frame, det)
 
-        # ---------------- SVM ----------------
-        svm_name, svm_conf = svm_predict(emb)
-        history_svm.append(svm_name)
-        svm_final = max(set(history_svm), key=history_svm.count)
+        if face.size == 0:
+            continue
 
-        # ---------------- COSINE ----------------
-        cos_name, cos_conf = cosine_predict(emb)
-        history_cos.append(cos_name)
-        cos_final = max(set(history_cos), key=history_cos.count)
+        emb = get_insightface_embedding(face)
 
-        # ---------------- DRAW ----------------
-        x1, y1, x2, y2 = face.bbox.astype(int)
+        if emb is None:
+            continue
 
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 255, 255), 2)
+        name, conf = cosine_predict(emb)
 
-        text1 = f"SVM: {svm_final} ({svm_conf:.1f}%)"
-        text2 = f"COS: {cos_final} ({cos_conf:.1f}%)"
+        history.append(name)
+        final_name = max(set(history), key=history.count)
 
-        cv2.putText(frame, text1, (x1, y1 - 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        bbox = det.bounding_box
+        x, y, w, h = bbox.origin_x, bbox.origin_y, bbox.width, bbox.height
 
-        cv2.putText(frame, text2, (x1, y1 - 5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        color = (0, 255, 0) if final_name != "Unknown" else (0, 0, 255)
 
-    cv2.imshow("SVM vs Cosine Comparison", frame)
+        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+
+        cv2.putText(frame,
+                    f"{final_name} ({conf:.1f}%)",
+                    (x, y - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2)
+
+    cv2.imshow("InsightFace Recognition", frame)
 
     if cv2.waitKey(1) & 0xFF == 27:
         break

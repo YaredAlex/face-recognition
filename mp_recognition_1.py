@@ -10,19 +10,20 @@ from collections import deque
 # -----------------------------
 DATASET_PATH = "dataset"
 CROPPED_PATH = "cropped_faces"
-DETECTOR_MODEL = "models/blaze_face_full_range.tflite"
-EMBEDDER_MODEL = "models/mobilenet_v3_small_075_224_embedder.tflite"
 
-THRESHOLD = 0.6
-TOP_K = 3
-INPUT_SIZE = 224  # required by your embedder
+DETECTOR_MODEL = "models/blaze_face_full_range.tflite"
+EMBEDDER_MODEL = "models/mobilenet_v3_large.tflite"
+LANDMARK_MODEL = "models/face_landmarker.task"
+
+INPUT_SIZE = 224
 
 os.makedirs(CROPPED_PATH, exist_ok=True)
 
 # -----------------------------
-# INIT MEDIAPIPE TASKS API
+# INIT MEDIAPIPE
 # -----------------------------
 BaseOptions = mp.tasks.BaseOptions
+VisionRunningMode = mp.tasks.vision.RunningMode
 
 FaceDetector = mp.tasks.vision.FaceDetector
 FaceDetectorOptions = mp.tasks.vision.FaceDetectorOptions
@@ -30,7 +31,8 @@ FaceDetectorOptions = mp.tasks.vision.FaceDetectorOptions
 ImageEmbedder = mp.tasks.vision.ImageEmbedder
 ImageEmbedderOptions = mp.tasks.vision.ImageEmbedderOptions
 
-VisionRunningMode = mp.tasks.vision.RunningMode
+FaceLandmarker = mp.tasks.vision.FaceLandmarker
+FaceLandmarkerOptions = mp.tasks.vision.FaceLandmarkerOptions
 
 face_detector = FaceDetector.create_from_options(
     FaceDetectorOptions(
@@ -42,145 +44,199 @@ face_detector = FaceDetector.create_from_options(
 embedder = ImageEmbedder.create_from_options(
     ImageEmbedderOptions(
         base_options=BaseOptions(model_asset_path=EMBEDDER_MODEL),
-        l2_normalize=True,
-        # quantize=True
-    # running_mode=VisionRunningMode.IMAGE
+        l2_normalize=True
+    )
+)
+
+landmarker = FaceLandmarker.create_from_options(
+    FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=LANDMARK_MODEL),
+        running_mode=VisionRunningMode.IMAGE,
+        num_faces=1,
+        output_face_blendshapes=False,
+        output_facial_transformation_matrixes=False
     )
 )
 
 # -----------------------------
-# STORAGE (grouped by person)
-# -----------------------------
-person_embeddings = {}
-
-# -----------------------------
-# DETECT FACES
+# FUNCTIONS
 # -----------------------------
 def detect_faces(image):
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=image)
     result = face_detector.detect(mp_image)
-    return result.detections
+    return result.detections if result.detections else []
 
-# -----------------------------
-# BETTER FACE CROP (square)
-# -----------------------------
+
 def extract_face(image, detection):
     bbox = detection.bounding_box
+    x, y, w, h = bbox.origin_x, bbox.origin_y, bbox.width, bbox.height
 
-    x, y = bbox.origin_x, bbox.origin_y
-    w, h = bbox.width, bbox.height
+    x, y = max(0, x), max(0, y)
+    return image[y:y + h, x:x + w]
 
-    cx, cy = x + w // 2, y + h // 2
-    size = int(max(w, h) * 1.4)
 
-    x1 = max(0, cx - size // 2)
-    y1 = max(0, cy - size // 2)
-    x2 = min(image.shape[1], cx + size // 2)
-    y2 = min(image.shape[0], cy + size // 2)
+def align_face(face_img):
+    rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-    return image[y1:y2, x1:x2]
+    result = landmarker.detect(mp_image)
+
+    if not result.face_landmarks:
+        return face_img
+
+    lm = result.face_landmarks[0]
+
+    left_eye = lm[33]
+    right_eye = lm[263]
+
+    h, w, _ = face_img.shape
+
+    lx, ly = int(left_eye.x * w), int(left_eye.y * h)
+    rx, ry = int(right_eye.x * w), int(right_eye.y * h)
+
+    angle = np.degrees(np.arctan2(ry - ly, rx - lx))
+
+    M = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+    return cv2.warpAffine(face_img, M, (w, h))
+
 
 # -----------------------------
-# GET EMBEDDING (normalized)
+# LANDMARK EMBEDDING
 # -----------------------------
-def get_embedding(face_img):
+def get_landmark_embedding(face_img):
+    rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+    result = landmarker.detect(mp_image)
+
+    if not result.face_landmarks:
+        return None
+
+    lm = result.face_landmarks[0]
+
+    emb = []
+    for p in lm:
+        emb.extend([p.x, p.y, p.z])
+
+    emb = np.array(emb, dtype=np.float32)
+
+    norm = np.linalg.norm(emb)
+    if norm == 0:
+        return None
+
+    return emb / norm
+
+
+# -----------------------------
+# IMAGE EMBEDDING
+# -----------------------------
+def get_image_embedding(face_img):
     face_img = cv2.resize(face_img, (INPUT_SIZE, INPUT_SIZE))
 
     rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-    result = embedder.embed(mp_image)
-    emb = result.embeddings[0].embedding
+    emb = embedder.embed(mp_image).embeddings[0].embedding
+    emb = np.array(emb, dtype=np.float32)
 
-    # extra normalization (important after averaging)
-    return emb / np.linalg.norm(emb)
+    norm = np.linalg.norm(emb)
+    if norm == 0:
+        return None
+
+    return emb / norm
+
+
+# -----------------------------
+# COMBINED EMBEDDING
+# -----------------------------
+def get_combined_embedding(face_img):
+    face_img = align_face(face_img)
+
+    landmark_emb = get_landmark_embedding(face_img)
+    image_emb = get_image_embedding(face_img)
+
+    if landmark_emb is None or image_emb is None:
+        return None
+
+    # Combine (you can weight them if needed)
+    combined = np.concatenate([0.7 * image_emb, 0.3 * landmark_emb])
+
+    # Final normalization
+    norm = np.linalg.norm(combined)
+    if norm == 0:
+        return None
+
+    return combined / norm
+
 
 # -----------------------------
 # LOAD DATASET
 # -----------------------------
-print("[INFO] Processing dataset...")
+print("[INFO] Loading dataset...")
+
+cosine_db = {}
 
 for file in os.listdir(DATASET_PATH):
-    if not (file.endswith(".jpg") or file.endswith(".png")):
+    if not file.lower().endswith((".jpg", ".png")):
         continue
 
     path = os.path.join(DATASET_PATH, file)
-    image = cv2.imread(path)
+    img = cv2.imread(path)
 
-    if image is None:
-        continue
-
-    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    detections = detect_faces(rgb)
-
-    if not detections:
-        print(f"[NO FACE] {file}")
+    if img is None:
         continue
 
     name = file.split("_")[0]
 
-    if name not in person_embeddings:
-        person_embeddings[name] = []
+    detections = detect_faces(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
     for i, det in enumerate(detections):
-        face_crop = extract_face(image, det)
+        face = extract_face(img, det)
 
-        if face_crop.size == 0:
+        if face.size == 0:
             continue
 
-        try:
-            emb = get_embedding(face_crop)
-            person_embeddings[name].append(emb)
+        emb = get_combined_embedding(face)
 
-            # Save cropped face for inspection
-            save_path = os.path.join(CROPPED_PATH, f"{name}_{i}.jpg")
-            cv2.imwrite(save_path, face_crop)
+        if emb is None:
+            continue
 
-            print(f"[OK] {file} -> face saved")
+        if name not in cosine_db:
+            cosine_db[name] = []
 
-        except Exception as e:
-            print(f"[ERROR] {file}: {e}")
+        cosine_db[name].append(emb)
 
-# -----------------------------
-# AVERAGE EMBEDDINGS
-# -----------------------------
-known_embeddings = []
-known_names = []
+        cv2.imwrite(os.path.join(CROPPED_PATH, f"{name}_{i}.jpg"), face)
 
-for name, embs in person_embeddings.items():
-    avg_emb = np.mean(embs, axis=0)
-    avg_emb = avg_emb / np.linalg.norm(avg_emb)
-
-    known_embeddings.append(avg_emb)
-    known_names.append(name)
-
-print(f"[INFO] Total identities: {len(known_names)}")
+print(f"[INFO] People loaded: {len(cosine_db)}")
 
 # -----------------------------
-# RECOGNITION (Top-K)
+# BUILD CENTROIDS
 # -----------------------------
-def recognize_face(embedding):
-    if len(known_embeddings) == 0:
-        return "Unknown", 0
-    # Compute cosine similarity.
-    similarity = ImageEmbedder.cosine_similarity(
-    embedding,
-    known_embeddings[0])
-    print("similarity is ",similarity)
-    similarities = cosine_similarity([embedding], known_embeddings)[0]
-    # Compute cosine similarity.
-    top_k_idx = np.argsort(similarities)[-TOP_K:]
-    top_scores = similarities[top_k_idx]
+cosine_vectors = []
+cosine_labels = []
 
-    avg_score = np.mean(top_scores)
-    best_idx = top_k_idx[np.argmax(top_scores)]
+for name, embs in cosine_db.items():
+    avg = np.mean(embs, axis=0)
+    avg = avg / np.linalg.norm(avg)
 
-    percent = avg_score * 100
+    cosine_vectors.append(avg)
+    cosine_labels.append(name)
 
-    if avg_score > THRESHOLD:
-        return known_names[best_idx], percent
+cosine_vectors = np.array(cosine_vectors)
 
-    return "Unknown", percent
+# -----------------------------
+# PREDICTION
+# -----------------------------
+def cosine_predict(emb, threshold=0.75):
+    sims = cosine_similarity([emb], cosine_vectors)[0]
+    idx = np.argmax(sims)
+
+    if sims[idx] < threshold:
+        return "Unknown", sims[idx] * 100
+
+    return cosine_labels[idx], sims[idx] * 100
+
 
 # -----------------------------
 # TEMPORAL SMOOTHING
@@ -188,49 +244,51 @@ def recognize_face(embedding):
 history = deque(maxlen=5)
 
 # -----------------------------
-# REAL-TIME WEBCAM
+# REAL-TIME
 # -----------------------------
 cap = cv2.VideoCapture(0)
 
-print("[INFO] Starting webcam... Press ESC to exit")
+print("[INFO] Running... Press ESC to exit")
 
-while cap.isOpened():
+while True:
     ret, frame = cap.read()
     if not ret:
         break
 
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    detections = detect_faces(rgb)
+    detections = detect_faces(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
-    if detections:
-        for det in detections:
-            face_crop = extract_face(frame, det)
+    for det in detections:
+        face = extract_face(frame, det)
 
-            if face_crop.size == 0:
-                continue
+        if face.size == 0:
+            continue
 
-            try:
-                emb = get_embedding(face_crop)
-                name, percent = recognize_face(emb)
+        emb = get_combined_embedding(face)
 
-                history.append(name)
-                final_name = max(set(history), key=history.count)
+        if emb is None:
+            continue
 
-                bbox = det.bounding_box
-                x, y = bbox.origin_x, bbox.origin_y
-                w, h = bbox.width, bbox.height
+        name, conf = cosine_predict(emb)
 
-                color = (0,255,0) if final_name != "Unknown" else (0,0,255)
-                label = f"{final_name} ({percent:.2f}%)"
+        history.append(name)
+        final_name = max(set(history), key=history.count)
 
-                cv2.rectangle(frame, (x,y), (x+w,y+h), color, 2)
-                cv2.putText(frame, label, (x, y-10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+        bbox = det.bounding_box
+        x, y, w, h = bbox.origin_x, bbox.origin_y, bbox.width, bbox.height
 
-            except Exception as e:
-                print("Runtime error:", e)
+        color = (0, 255, 0) if final_name != "Unknown" else (0, 0, 255)
 
-    cv2.imshow("Improved Face Recognition", frame)
+        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+
+        cv2.putText(frame,
+                    f"{final_name} ({conf:.1f}%)",
+                    (x, y - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2)
+
+    cv2.imshow("Combined Landmark + Embedding Recognition", frame)
 
     if cv2.waitKey(1) & 0xFF == 27:
         break
